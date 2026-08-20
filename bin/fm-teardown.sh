@@ -158,6 +158,8 @@ SUB_HOME_PARENT_MARKER=".fm-secondmate-parent"
 . "$SCRIPT_DIR/fm-gate-refuse-lib.sh"
 # shellcheck source=bin/fm-pr-lib.sh
 . "$SCRIPT_DIR/fm-pr-lib.sh"
+# shellcheck source=bin/fm-check-lib.sh
+. "$SCRIPT_DIR/fm-check-lib.sh"
 # shellcheck source=bin/fm-public-followup-lib.sh
 . "$SCRIPT_DIR/fm-public-followup-lib.sh"
 # shellcheck source=bin/fm-secondmate-registry-lib.sh
@@ -678,7 +680,7 @@ retire_busy_state() {
 }
 
 validate_pr_poll_cleanup() {
-  local state_dir=$1 id=$2 quarantine state_device artifact has_artifact=0
+  local state_dir=$1 id=$2 quarantine state_device artifact has_artifact=0 trust_dir trust
   fm_task_id_path_safe "$id" || return 0
   quarantine="$state_dir/.pr-check-quarantine"
   if [ "$id" = _noncanonical ] \
@@ -689,9 +691,10 @@ validate_pr_poll_cleanup() {
     echo "REFUSED: legacy PR-check quarantine migration is incomplete; preserving task state." >&2
     return 1
   fi
+  trust_dir=$(fm_custom_check_trust_dir "$state_dir") || return 1
   for artifact in "$state_dir/$id.check.sh" "$state_dir/$id.pr-poll" \
     "$state_dir/$id.pr-poll-registration" "$state_dir/$id.pr-poll-retirement" \
-    "$state_dir/$id.check-trust"; do
+    "$trust_dir/$id.check-trust" "$state_dir/$id.check-trust"; do
     [ -e "$artifact" ] || [ -L "$artifact" ] || continue
     has_artifact=1
   done
@@ -719,6 +722,17 @@ validate_pr_poll_cleanup() {
       return 1
     }
   fi
+  # The custom-check trust record sits outside state/ (bin/fm-check-lib.sh owns
+  # why), so it is validated against its own directory's device rather than the
+  # task state device.
+  trust="$trust_dir/$id.check-trust"
+  if [ -e "$trust" ] || [ -L "$trust" ]; then
+    if [ ! -d "$trust_dir" ] || [ -L "$trust_dir" ] \
+      || ! fm_pr_private_file_valid "$trust" 600 "$(fm_pr_file_device "$trust_dir")"; then
+      echo "REFUSED: unsafe custom check trust record; preserving task state." >&2
+      return 1
+    fi
+  fi
   [ -e "$quarantine" ] || [ -L "$quarantine" ] || return 0
   if [ ! -d "$state_dir" ] || [ -L "$state_dir" ] \
     || [ ! -d "$quarantine" ] || [ -L "$quarantine" ]; then
@@ -740,12 +754,15 @@ validate_pr_poll_cleanup() {
 }
 
 remove_pr_poll_artifacts() {
-  local state_dir=$1 id=$2 quarantine artifact
+  local state_dir=$1 id=$2 quarantine artifact trust_dir
   validate_pr_poll_cleanup "$state_dir" "$id" || return 1
   fm_pr_poll_retirement_recover_one "$state_dir" "$id" "$SCRIPT_DIR/fm-pr-poll.sh" || return 1
+  trust_dir=$(fm_custom_check_trust_dir "$state_dir") || return 1
+  # The second path is the pre-relocation location; a home upgraded mid-flight
+  # can still be carrying one, and leaving it behind would outlive the task.
   rm -f "$state_dir/$id.check.sh" "$state_dir/$id.pr-poll" \
     "$state_dir/$id.pr-poll-registration" "$state_dir/$id.pr-poll-retirement" \
-    "$state_dir/$id.check-trust" || return 1
+    "$trust_dir/$id.check-trust" "$state_dir/$id.check-trust" || return 1
   if fm_task_id_path_safe "$id"; then
     quarantine="$state_dir/.pr-check-quarantine"
     if [ -d "$quarantine" ] && [ ! -L "$quarantine" ]; then
@@ -2543,7 +2560,8 @@ rm -f "$STATE/$ID.turn-ended" "$STATE/$ID.meta" \
   "$STATE/$ID.kimi-turnend-token" "$STATE/$ID.muse-session" \
   "$STATE/$ID.muse-session-current" "$STATE/$ID.cursor-session" \
   "$STATE/$ID.control-relaunch" "$STATE/$ID.control-relaunch.meta-prior" \
-  "$STATE/$ID.control-relaunch.brief-prior" "$STATE/$ID.control-relaunch.note"
+  "$STATE/$ID.control-relaunch.brief-prior" "$STATE/$ID.control-relaunch.note" \
+  "$DATA/sandbox-grants/$ID.json" "$STATE/$ID.sandbox-grant.json"
 fm_lock_release "$META_LOCK"
 META_LOCK_HELD=0
 if [ "$KIND" != scout ] && [ "$KIND" != secondmate ] && [ "$MODE" != local-only ]; then

@@ -161,6 +161,10 @@
 #     __OPINPUT__   absolute path to the canonical operational-input encoder
 #     __WORKTREE__  absolute path to the task worktree
 #     __CURSORBIN__ resolved, cursor-verified executable for a cursor launch
+# A sandbox-wrapped harness additionally gets a macOS seatbelt grant for this home's
+# state/, placed in the worktree's .claude/settings.json (never on the command line, which
+# would displace the wrapper's own settings layer) and recorded at
+# state/<task-id>.sandbox-grant.json; teardown removes the record.
 # Verified per-harness turn-end hooks are installed automatically where enabled; some live outside the worktree.
 # Kimi uses one surgically installed Firstmate region in $HOME/.kimi-code/config.toml,
 # a firstmate-owned global hook and registry, and a gitignored per-task pointer.
@@ -1111,7 +1115,10 @@ launch_template() {
     # does NOT suppress the interactive ghost text (verified empirically), so the env
     # var is the correct control. The dim-aware composer reader in fm-tmux-lib.sh is
     # the defense-in-depth backstop for any pane this flag cannot reach.
-    claude) printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude --dangerously-skip-permissions __MODELFLAG____EFFORTFLAG__"$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
+    # __SBXSETTINGS__ is normally empty: the seatbelt status grant rides the
+    # worktree settings file. It carries a --settings fallback only when that
+    # file is one the project tracks (see the grant block further below).
+    claude) printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude --dangerously-skip-permissions __SBXSETTINGS____MODELFLAG____EFFORTFLAG__"$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
     codex)
       if [ "$kind" = secondmate ]; then
         printf '%s' 'codex __MODELFLAG____EFFORTFLAG__--dangerously-bypass-approvals-and-sandbox "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
@@ -2574,6 +2581,238 @@ EOF
   esac
 fi
 
+# macOS seatbelt grant for the crewmate's own status writes.
+#
+# Meta-packaged harnesses launch through a wrapper that runs the agent under
+# `sandbox-exec -f <root>/os/mac/profile.sb`. That profile denies by default and
+# its writable set is the launch working directory, the temp roots, ~/Library,
+# ~/.<dotdir>, the git common dir the wrapper adds for worktrees, and up to ten
+# ADDITIONAL_DIR_N subpaths filled from `permissions.additionalDirectories`.
+# A firstmate home outside all of those - the ordinary ~/firstmate case - denies
+# every write under state/ with EPERM even though the directory is
+# user-writable, which silences the crewmate's status appends, its turn-end
+# touch, and its busy-state record at once. The git common dir already being
+# granted is why the same worker can still commit and push from inside the home.
+#
+# The grant is this home's state directory and nothing wider. The profile can
+# only express `(subpath ...)`, and firstmate's own hook contract needs
+# directory-level writes there - an atomic `mv` onto state/<id>.busy-state and a
+# `mkdir` lock - so no narrower grant can express what the worker needs.
+#
+# WHERE the grant lives is a safety property, not a convenience. It is written
+# under data/, which no worker can write, and never inside the worktree or
+# state/, both of which the seatbelt grants the worker. A grant file a worker
+# can edit is a grant channel: the worker adds a directory, the file outlives
+# its task, and the next launch into that worktree widens the sandbox for
+# whoever gets it. data/sandbox-grants/ is rewritten from scratch by this script
+# on every spawn and is unreachable from inside any sandboxed worker.
+#
+# The profile lookup is the real discriminator: only a sandbox-wrapping install
+# ships one, so an upstream or otherwise unwrapped harness takes no grant and
+# launches exactly as before. The sandbox-exec probe alongside it only
+# distinguishes platform - macOS always has it, Linux never does - and is there
+# so a Linux install of the same package, which still carries os/mac/, does not
+# get a grant it has no use for.
+resolve_real_path() {  # <path>
+  local p=$1 dir link
+  while [ -L "$p" ]; do
+    link=$(readlink "$p") || return 1
+    case "$link" in /*) p=$link ;; *) p="$(dirname "$p")/$link" ;; esac
+  done
+  dir=$(cd "$(dirname "$p")" 2>/dev/null && pwd -P) || return 1
+  printf '%s/%s\n' "${dir%/}" "$(basename "$p")"
+}
+
+# Identify a sandbox-wrapping harness by the seatbelt profile its install ships
+# rather than by an install path this script would have to hardcode. No profile
+# means the harness runs unwrapped and needs no grant.
+meta_sandbox_root() {  # <command-name>
+  local bin real dir
+  bin=$(command -v "$1" 2>/dev/null) || return 1
+  real=$(resolve_real_path "$bin") || return 1
+  dir=$(dirname "$real")
+  while [ -n "$dir" ] && [ "$dir" != / ]; do
+    if [ -f "$dir/os/mac/profile.sb" ]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+    dir=$(dirname "$dir")
+  done
+  return 1
+}
+
+# Run the harness far enough for the wrapper to compose its sandbox invocation,
+# with sandbox-exec shimmed onto PATH so the composed argv is captured instead of
+# executed. Nothing runs under the shim: it records and exits. Prints the argv.
+sandbox_capture_launch_argv() {  # <worktree> [extra harness args...]
+  local wt=$1 shim log out
+  shift
+  shim=$(mktemp -d "${TMPDIR:-/tmp}/fm-sbxcap.XXXXXX") || return 1
+  log="$shim/argv"
+  # shellcheck disable=SC2016  # deliberate: these expand in the shim, not here
+  {
+    printf '%s\n' '#!/bin/sh'
+    printf '%s\n' 'printf "%s\n" "$*" > "$FM_SBX_CAPTURE_LOG"'
+    printf '%s\n' 'exit 0'
+  } > "$shim/sandbox-exec" || { rm -rf "$shim"; return 1; }
+  chmod 0700 "$shim/sandbox-exec" || { rm -rf "$shim"; return 1; }
+  ( cd "$wt" && PATH="$shim:$PATH" FM_SBX_CAPTURE_LOG="$log" \
+      claude --version "$@" >/dev/null 2>&1 ) || true
+  out=$(cat "$log" 2>/dev/null) || true
+  rm -rf "$shim"
+  [ -n "$out" ] || return 1
+  printf '%s\n' "$out"
+}
+
+# The settings object the wrapper injects for the agent CLI, lifted out of the
+# captured argv. The CLI takes the LAST --settings and replaces rather than
+# merges, so a grant handed over as a bare file would drop this layer along with
+# its effort level and model overrides; merging the grant into a copy of it is
+# what keeps the launched worker configured the way an ungranted one would be.
+sandbox_wrapper_settings() {  # <captured-argv>
+  local argv=$1 rest
+  case "$argv" in *'--settings {'*) ;; *) return 1 ;; esac
+  rest=${argv#*--settings }
+  printf '%s' "$rest" | awk '
+    BEGIN { depth = 0 }
+    {
+      for (i = 1; i <= length($0); i++) {
+        c = substr($0, i, 1)
+        if (c == "{") depth++
+        else if (c == "}") {
+          depth--
+          if (depth == 0) { print substr($0, 1, i); exit }
+        }
+      }
+    }'
+}
+
+# The capture costs a full harness start (measured at several seconds), which is
+# far too much to pay on every spawn, and the layer only changes when the harness
+# does. Cache it against the launcher binary's own identity so the probe runs
+# once per installed build. The cache lives beside the grants, under data/, so no
+# worker can seed it.
+sandbox_wrapper_settings_cached() {  # <worktree> <launcher-root>
+  local wt=$1 root=$2 cache key line argv wrapper bin mtime
+  cache="$SBX_GRANT_DIR/.wrapper-settings"
+  bin=$(command -v claude 2>/dev/null) || return 1
+  mtime=$(stat -f %m "$root/os/mac/profile.sb" 2>/dev/null \
+    || stat -c %Y "$root/os/mac/profile.sb" 2>/dev/null) || return 1
+  key="$bin:$root:$mtime"
+  if [ -f "$cache" ]; then
+    IFS= read -r line < "$cache" || line=
+    if [ "$line" = "$key" ]; then
+      wrapper=$(sed -n '2p' "$cache")
+      [ -n "$wrapper" ] && { printf '%s\n' "$wrapper"; return 0; }
+    fi
+  fi
+  argv=$(sandbox_capture_launch_argv "$wt") || return 1
+  wrapper=$(sandbox_wrapper_settings "$argv") || return 1
+  [ -n "$wrapper" ] || return 1
+  printf '%s\n%s\n' "$key" "$wrapper" > "$cache" 2>/dev/null || true
+  printf '%s\n' "$wrapper"
+}
+
+SBX_SETTINGS=''
+SBX_GRANT_DIR="$DATA/sandbox-grants"
+SBX_GRANT_FILE="$SBX_GRANT_DIR/$ID.json"
+SBX_LEGACY_GRANT="$STATE_REAL/$ID.sandbox-grant.json"
+# The pre-relocation record sat in state/, which the grant itself makes writable;
+# a home upgraded mid-flight must not keep one lying around.
+rm -f "$SBX_LEGACY_GRANT" 2>/dev/null || true
+
+if command -v sandbox-exec >/dev/null 2>&1 && meta_sandbox_root "$HARNESS" >/dev/null 2>&1; then
+  case "$HARNESS" in
+    claude)
+      # Scoped, and restored immediately: everything this script writes after
+      # the grant - task metadata, brief copies, per-harness wiring - would
+      # otherwise inherit a private umask it was never written for.
+      sbx_old_umask=$(umask)
+      umask 077
+      mkdir -p "$SBX_GRANT_DIR" || {
+        umask "$sbx_old_umask"
+        echo "error: cannot create $SBX_GRANT_DIR for the sandbox status grant; the" \
+             "worker could not report status, so refusing to spawn $ID" >&2
+        exit 1
+      }
+      sbx_bare="{\"permissions\":{\"additionalDirectories\":[\"$(json_escape "$STATE_REAL")\"]}}"
+      sbx_merged=
+      if ! command -v jq >/dev/null 2>&1; then
+        echo "warning: jq is not installed, so the harness wrapper's own settings layer" \
+             "cannot be carried across the status grant for $ID; the worker keeps its" \
+             "default model but launches without the wrapper's effort level and model" \
+             "overrides. Install jq to remove this" >&2
+      elif ! sbx_wrapper=$(sandbox_wrapper_settings_cached "$WT" "$(meta_sandbox_root "$HARNESS")") \
+        || [ -z "$sbx_wrapper" ]; then
+        echo "warning: could not read the settings layer the harness wrapper injects for" \
+             "$ID, so the status grant cannot carry it; the worker keeps its default" \
+             "model but launches without the wrapper's effort level and model overrides" >&2
+      else
+        sbx_merged=$(printf '%s' "$sbx_wrapper" | jq -c --arg d "$STATE_REAL" \
+          '.permissions //= {} | .permissions.additionalDirectories =
+             ((.permissions.additionalDirectories // []) + [$d])' 2>/dev/null) || sbx_merged=
+        [ -n "$sbx_merged" ] ||
+          echo "warning: could not merge the status grant into the harness wrapper's" \
+               "settings layer for $ID; the worker launches without its effort level" \
+               "and model overrides" >&2
+      fi
+      printf '%s\n' "${sbx_merged:-$sbx_bare}" > "$SBX_GRANT_FILE" || {
+        umask "$sbx_old_umask"
+        echo "error: cannot write the sandbox status grant at $SBX_GRANT_FILE; the" \
+             "worker could not report status, so refusing to spawn $ID" >&2
+        exit 1
+      }
+      umask "$sbx_old_umask"
+      [ -s "$SBX_GRANT_FILE" ] || {
+        echo "error: the sandbox status grant at $SBX_GRANT_FILE is empty; the" \
+             "worker could not report status, so refusing to spawn $ID" >&2
+        exit 1
+      }
+      SBX_SETTINGS="--settings $(shell_quote "$SBX_GRANT_FILE") "
+
+      # The wrapper merges every additionalDirectories source into ten
+      # ADDITIONAL_DIR_N slots and drops the overflow silently, so a task copy
+      # carrying its own crowded settings file can push this grant out and leave
+      # a worker unable to say anything. Confirming that on every spawn would
+      # cost a full harness start each time, and measured placement puts a
+      # --settings entry early, right after the git common dir. So the cheap
+      # count decides whether the authoritative check is worth paying for, and
+      # only a genuinely crowded file pays it.
+      sbx_crowd=0
+      if [ -f "$WT/.claude/settings.json" ] && command -v jq >/dev/null 2>&1; then
+        sbx_crowd=$(jq -r '(.permissions.additionalDirectories // []) | length' \
+          "$WT/.claude/settings.json" 2>/dev/null) || sbx_crowd=0
+        case "$sbx_crowd" in ''|*[!0-9]*) sbx_crowd=0 ;; esac
+      fi
+      if [ "$sbx_crowd" -ge 8 ]; then
+        if sbx_check=$(sandbox_capture_launch_argv "$WT" --settings "$SBX_GRANT_FILE"); then
+          case " $sbx_check " in
+            *"ADDITIONAL_DIR_"*"=$STATE_REAL "*) ;;
+            *)
+              echo "error: the task copy's .claude/settings.json declares $sbx_crowd" \
+                   "additional directories and the harness wrapper had no sandbox slot" \
+                   "left for $STATE_REAL, so the worker could not report status." \
+                   "Refusing to spawn $ID" >&2
+              exit 1
+              ;;
+          esac
+        else
+          echo "warning: the task copy's .claude/settings.json declares $sbx_crowd" \
+               "additional directories, which can exhaust the wrapper's ten sandbox" \
+               "slots, and firstmate could not confirm the status grant for $ID" \
+               "reached one; if the worker never reports, this is the first thing to check" >&2
+        fi
+      fi
+      ;;
+    *)
+      echo "warning: $HARNESS launches under its own sandbox wrapper and firstmate" \
+           "has no verified grant route for it, so this worker cannot write" \
+           "$STATE_REAL/$ID.status; its status, turn-end, and busy-state signals" \
+           "will be refused and it will look silent rather than stuck" >&2
+      ;;
+  esac
+fi
+
 # Delivery posture recorded in meta so fm-teardown's safety check and the
 # validate/merge stages can branch on it. A ship task carries the explicit
 # per-task decision validated above; a secondmate's posture is fixed; a scout
@@ -2714,6 +2953,7 @@ sq_opinput=$(shell_quote "$FM_ROOT/bin/fm-operational-input.sh")
 sq_worktree=$(shell_quote "$WT")
 MODELFLAG=$(model_flag_for_harness "$HARNESS" "$MODEL")
 EFFORTFLAG=$(effort_flag_for_harness "$HARNESS" "$EFFORT")
+LAUNCH=${LAUNCH//__SBXSETTINGS__/$SBX_SETTINGS}
 LAUNCH=${LAUNCH//__MODELFLAG__/$MODELFLAG}
 LAUNCH=${LAUNCH//__EFFORTFLAG__/$EFFORTFLAG}
 LAUNCH=${LAUNCH//__BRIEF__/$sq_brief}
