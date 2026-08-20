@@ -211,11 +211,38 @@ Cursor is deliberately outside this cursor-anchored empty-composer matrix becaus
 A Meta-packaged harness runs under `sandbox-exec -f <root>/os/mac/profile.sb`, applied by the install's launcher rather than by the agent CLI.
 That profile is `(deny default)` and its writable set is the launch working directory, the temp roots, `~/Library`, `~/.<dotdir>`, the git worktree common dir the launcher adds, and up to ten `ADDITIONAL_DIR_N` subpaths the launcher fills from `permissions.additionalDirectories`.
 A firstmate home outside all of those denies every write under `state/` with `EPERM`, which refuses a crewmate's status appends, its `state/<id>.turn-ended` touch, and its `state/<id>.busy-state` record at once, while the pre-granted git common dir still lets the same worker commit and push.
-`bin/fm-spawn.sh` therefore launches `claude` with a `--settings` grant naming this home's `state/` directory.
+`bin/fm-spawn.sh` therefore places a grant naming this home's `state/` directory in the task worktree's own `.claude/settings.json`.
 The grant is a directory rather than one file because the profile can only express `(subpath ...)`, and because firstmate's own hook contract needs directory-level writes there - an atomic `mv` onto `state/<id>.busy-state` and a `mkdir` lock.
 
-Verified on 2026-08-20 on macOS 25.6.0 arm64 against Claude Code at Meta 2.1.234, with the scratch home placed in `$HOME` so it sits outside every default writable root.
-The writes ride a Stop hook, so the verdict is the sandbox's rather than the model's.
+### Why the grant does not ride the launch command
+
+The launcher injects its own `--settings <inline JSON>` for the agent CLI and forwards the caller's arguments after it.
+`--settings` is single-valued, so a grant passed that way arrives second and replaces the launcher's layer outright.
+Captured on 2026-08-20 by shimming `sandbox-exec` onto `PATH` and reading the composed command, with `claude --version` as the inner command:
+
+```text
+A: no grant                       1 settings argument
+   --settings {"cleanupPeriodDays":15,"effortLevel":"high","fastMode":false,"model":"claude-opus-5[1m]",...}
+B: grant via --settings <file>    2 settings arguments   <- displaces the layer above
+C: grant via worktree settings    1 settings argument    <- identical to A
+```
+
+All three place the grant in a real seatbelt slot, so only the settings layer distinguishes them:
+
+```text
+A: ADDITIONAL_DIR_0=<worktree>          (unused slots default to the working directory)
+B: ADDITIONAL_DIR_0=<home>/state
+C: ADDITIONAL_DIR_0=<home>/state
+```
+
+The default model survives route B because the launcher also exports it (`ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5[1m]`, present and identical in both A and B), but `effortLevel` rides only the settings JSON and is lost.
+Route C is therefore the shipped path; route B remains as a warned fallback for a project that tracks `.claude/settings.json`, since editing a tracked file would leave uncommitted work in the task copy.
+`.claude/settings.local.json` is not a usable channel: the launcher does not read it for `additionalDirectories`, with or without a `settings.json` beside it.
+
+### Live guard
+
+Verified on 2026-08-20 on macOS 25.6.0 arm64 against Claude Code at Meta 2.1.236, with the scratch home placed in `$HOME` so it sits outside every default writable root, and the workspace a real git worktree so the wrapper spends `ADDITIONAL_DIR_0` on the git common dir exactly as it does in production.
+The writes ride a Stop hook, so the verdict is the sandbox's rather than the model's, and a marker written to an always-writable path separates "the sandbox refused" from "the turn never ran".
 
 ```sh
 FM_SANDBOX_GRANT_LIVE=1 tests/fm-spawn-sandbox-grant-live-e2e.test.sh
@@ -224,9 +251,11 @@ FM_SANDBOX_GRANT_LIVE=1 tests/fm-spawn-sandbox-grant-live-e2e.test.sh
 Observed output:
 
 ```text
-ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.234 (Claude Code) ): an ungranted state write is refused (the hazard is real)
-ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.234 (Claude Code) ): the --settings grant makes the task's status file writable
-ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.234 (Claude Code) ): the grant stays scoped to state/ and leaves data/ refused
+ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.236 (Claude Code) ): an ungranted state write is refused (the hazard is real)
+ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.236 (Claude Code) ): the worktree settings grant makes the task's status file writable
+ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.236 (Claude Code) ): the grant stays scoped to state/ and leaves data/ refused
+ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.236 (Claude Code) ): the production grant leaves the wrapper's settings layer intact (one settings argument)
+ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.236 (Claude Code) ): the --settings fallback still costs the wrapper's layer, as documented and warned about
 # codex: sandbox-wrapped, but firstmate has no verified grant route for it; fm-spawn warns at spawn time instead of launching a silent worker
 # opencode: sandbox-wrapped, but firstmate has no verified grant route for it; fm-spawn warns at spawn time instead of launching a silent worker
 # pi: sandbox-wrapped, but firstmate has no verified grant route for it; fm-spawn warns at spawn time instead of launching a silent worker
@@ -237,7 +266,7 @@ ok - live sandbox status-grant guard verified 1 harness(es)
 Codex, OpenCode, Pi, and Muse ship a byte-identical `os/mac/profile_common.sb` (sha256 prefix `6847910f8cc513fc`, ten `ADDITIONAL_DIR_N` slots) and are denied identically, so the mechanism is fleet-wide rather than Claude-specific.
 The route that works for Claude does not carry to them: at codex-cli 0.147.0 a `<cwd>/.claude/settings.json` grant left the write refused, matching its ungranted baseline, and `--settings` is not a flag those CLIs accept.
 Those adapters therefore take no grant and `bin/fm-spawn.sh` warns at spawn time; their grant route remains unknown and is follow-up work.
-Two Claude-side routes were also measured and rejected: `--add-dir` is forwarded only to the inner CLI and never reaches the launcher's profile, and an `additionalDirectories` entry naming a file rather than a directory is refused.
+Two further Claude-side routes were measured and rejected: `--add-dir` is forwarded only to the inner CLI and never reaches the launcher's profile, and an `additionalDirectories` entry naming a file rather than a directory is refused.
 This guard is the refresh command after an upgrade to any wrapped harness; rerun it and update the versions above rather than trusting this section across releases.
 
 ## Herdr

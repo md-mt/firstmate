@@ -19,6 +19,19 @@ POLL="$ROOT/bin/fm-pr-poll.sh"
 WATCH="$ROOT/bin/fm-watch.sh"
 TEARDOWN="$ROOT/bin/fm-teardown.sh"
 REGISTER="$ROOT/bin/fm-check-register.sh"
+
+# Custom-check trust records live outside state/, so a sandbox-granted worker
+# cannot author one (bin/fm-check-lib.sh owns why). Tests must look where the
+# record actually is rather than next to the script it authenticates.
+trust_path() {  # <state-dir> <id>
+  printf '%s/data/check-trust/%s.check-trust\n' "$(dirname "$1")" "$2"
+}
+
+# The watcher snapshots a verified check into the same directory, for the same
+# reason: the copy it executes must be out of a granted worker's reach.
+trust_dir_of() {  # <state-dir>
+  printf '%s/data/check-trust\n' "$(dirname "$1")"
+}
 TMP_ROOT=$(fm_test_tmproot fm-pr-check-security)
 BASE_PATH=${FM_TEST_BASE_PATH:-/usr/bin:/bin:/usr/sbin:/sbin}
 REAL_CP=$(command -v cp)
@@ -1646,7 +1659,7 @@ test_complete_single_link_validation() {
   rc=$?
   set -e
   [ "$rc" -ne 0 ] || fail "custom check registration accepted a hard-linked source"
-  [ ! -e "$state/custom.check-trust" ] || fail "rejected hard-linked custom check received a trust record"
+  [ ! -e "$(trust_path "$state" custom)" ] || fail "rejected hard-linked custom check received a trust record"
   rm -f "$alias"
   FM_HOME="$dir/home" "$REGISTER" custom >/dev/null \
     || fail "could not register the custom check single-link fixture"
@@ -1658,7 +1671,7 @@ test_complete_single_link_validation() {
   fm_custom_check_snapshot_cleanup
   rm -f "$alias"
   alias="$dir/custom-trust.alias"
-  ln "$state/custom.check-trust" "$alias"
+  ln "$(trust_path "$state" custom)" "$alias"
   ! fm_custom_check_registered "$state" custom \
     || fail "hard-linked custom check trust remained authenticated"
   ! fm_custom_check_snapshot_prepare "$state" custom \
@@ -1675,7 +1688,7 @@ test_complete_single_link_validation() {
   rc=$?
   set -e
   [ "$rc" -ne 0 ] || fail "custom check registration accepted a non-private source"
-  [ ! -e "$state/custom.check-trust" ] || fail "non-private custom check received a trust record"
+  [ ! -e "$(trust_path "$state" custom)" ] || fail "non-private custom check received a trust record"
   chmod 0700 "$state/custom.check.sh"
   FM_HOME="$dir/home" "$REGISTER" custom >/dev/null \
     || fail "could not register private custom check fixture"
@@ -2506,8 +2519,10 @@ SH
     i=$((i + 1))
   done
   [ -s "$child_pid_file" ] || fail "watcher did not start the custom check child"
-  find "$state" -maxdepth 1 -name '.fm-custom-check.*' -print | grep . >/dev/null \
+  find "$(trust_dir_of "$state")" -maxdepth 1 -name '.fm-custom-check.*' -print | grep . >/dev/null \
     || fail "watcher did not create the custom check snapshot"
+  find "$state" -maxdepth 1 -name '.fm-custom-check.*' -print | grep . >/dev/null \
+    && fail "the executed snapshot must not live in the directory a granted worker can write"
   child_pid=$(cat "$child_pid_file")
   kill -TERM "$pid" 2>/dev/null || fail "could not signal watcher during custom check"
   i=0
@@ -2524,7 +2539,7 @@ SH
   wait "$pid" || rc=$?
   [ "$rc" -ne 0 ] || fail "signaled watcher exited successfully"
   ! kill -0 "$child_pid" 2>/dev/null || fail "signaled watcher left the custom check child running"
-  ! find "$state" -maxdepth 1 -name '.fm-custom-check.*' -print | grep . >/dev/null \
+  ! find "$(trust_dir_of "$state")" -maxdepth 1 -name '.fm-custom-check.*' -print | grep . >/dev/null \
     || fail "signaled watcher left a private custom check snapshot"
   ! find "$state" -maxdepth 1 -name '.fm-check-output.*' -print | grep . >/dev/null \
     || fail "signaled watcher left a private check output file"
@@ -2607,7 +2622,7 @@ SH
     wait "$child_pid" 2>/dev/null || true
     [ "$alive" -eq 0 ] || fail "$backend watcher left a returned check descendant alive"
     [ ! -e "$sentinel" ] || fail "$backend returned check descendant reached its sentinel"
-    ! find "$state" -maxdepth 1 -name '.fm-custom-check.*' -print | grep . >/dev/null \
+    ! find "$(trust_dir_of "$state")" -maxdepth 1 -name '.fm-custom-check.*' -print | grep . >/dev/null \
       || fail "$backend watcher left a private custom check snapshot"
     ! find "$state" -maxdepth 1 -name '.fm-check-output.*' -print | grep . >/dev/null \
       || fail "$backend watcher left a private check output file"
@@ -2630,7 +2645,8 @@ test_teardown_removes_poll_artifacts() {
   printf 'check\n' > "$dir/home/state/task-a.check.sh"
   printf 'data\n' > "$dir/home/state/task-a.pr-poll"
   printf 'registration\n' > "$dir/home/state/task-a.pr-poll-registration"
-  printf 'trust\n' > "$dir/home/state/task-a.check-trust"
+  mkdir -p "$dir/home/data/check-trust"
+  printf 'trust\n' > "$(trust_path "$dir/home/state" task-a)"
   mkdir -p "$dir/home/state/.pr-check-quarantine"
   chmod 0700 "$dir/home/state/.pr-check-quarantine"
   printf 'legacy\n' > "$dir/home/state/.pr-check-quarantine/task-a.check.abc123"
@@ -2648,7 +2664,7 @@ SH
   [ ! -e "$dir/home/state/task-a.check.sh" ] || fail "teardown left the runnable check"
   [ ! -e "$dir/home/state/task-a.pr-poll" ] || fail "teardown left the sidecar"
   [ ! -e "$dir/home/state/task-a.pr-poll-registration" ] || fail "teardown left the PR poll registration"
-  [ ! -e "$dir/home/state/task-a.check-trust" ] || fail "teardown left the custom check registration"
+  [ ! -e "$(trust_path "$dir/home/state" task-a)" ] || fail "teardown left the custom check registration"
   ! find "$dir/home/state/.pr-check-quarantine" -name 'task-a.*' -print 2>/dev/null | grep . >/dev/null \
     || fail "teardown left task quarantine artifacts"
 
@@ -3180,7 +3196,7 @@ test_external_merge_transition_retires_only_terminal_poll() {
     ack_watcher_cycle "$state" || fail "$label control wake acknowledgement failed"
   done
 
-  rm -f "$state/z-stop.check.sh" "$state/z-stop.check-trust" "$state/.last-check"
+  rm -f "$state/z-stop.check.sh" "$(trust_path "$state" z-stop)" "$state/.last-check"
   set +e
   FM_TEST_GH_STATE=MERGED run_watcher_bounded "$dir/home" "$dir/fakebin" > "$dir/merged.out" 2> "$dir/merged.err"
   rc=$?
@@ -3279,7 +3295,7 @@ test_retirement_refuses_replacement_and_nonterminal_results() {
   rc=$?
   set -e
   [ "$rc" -eq 0 ] || fail "merged custom watcher failed: $(cat "$dir/custom.err")"
-  [ -f "$state/custom.check.sh" ] && [ -f "$state/custom.check-trust" ] \
+  [ -f "$state/custom.check.sh" ] && [ -f "$(trust_path "$state" custom)" ] \
     || fail "custom merged output was retired as a PR poll"
   [ ! -e "$state/custom.pr-poll-retirement" ] || fail "custom check received a PR receipt"
   pass "replacement, nonterminal, tampered, and custom results receive no deletion authority"
