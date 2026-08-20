@@ -661,6 +661,11 @@ exit 0
 SH
   chmod +x "$fakebin/tmux"
   fm_fake_exit0 "$fakebin" pi
+  # Pin an UNWRAPPED claude so these launch assertions never depend on whether
+  # the developer's machine has a sandbox-wrapped install, which would add
+  # fm-spawn's seatbelt status grant to the command. That grant has its own
+  # coverage in tests/fm-spawn-sandbox-grant.test.sh.
+  fm_fake_exit0 "$fakebin" claude
   printf '%s\n' "$fakebin"
 }
 

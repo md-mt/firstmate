@@ -161,6 +161,10 @@
 #     __OPINPUT__   absolute path to the canonical operational-input encoder
 #     __WORKTREE__  absolute path to the task worktree
 #     __CURSORBIN__ resolved, cursor-verified executable for a cursor launch
+#     __SBXSETTINGS__ quoted `--settings <file>` carrying the macOS seatbelt grant that
+#                  lets a sandbox-wrapped worker write this home's state/, or empty when
+#                  the harness ships no seatbelt profile; the grant file is
+#                  state/<task-id>.sandbox-grant.json, written here and removed by teardown
 # Verified per-harness turn-end hooks are installed automatically where enabled; some live outside the worktree.
 # Kimi uses one surgically installed Firstmate region in $HOME/.kimi-code/config.toml,
 # a firstmate-owned global hook and registry, and a gitignored per-task pointer.
@@ -1111,7 +1115,10 @@ launch_template() {
     # does NOT suppress the interactive ghost text (verified empirically), so the env
     # var is the correct control. The dim-aware composer reader in fm-tmux-lib.sh is
     # the defense-in-depth backstop for any pane this flag cannot reach.
-    claude) printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude --dangerously-skip-permissions __MODELFLAG____EFFORTFLAG__"$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
+    # __SBXSETTINGS__ carries the macOS seatbelt status-write grant when the
+    # firstmate home sits outside the sandbox's default writable set; it is
+    # empty whenever no grant is needed (see the grant block further below).
+    claude) printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude --dangerously-skip-permissions __SBXSETTINGS____MODELFLAG____EFFORTFLAG__"$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
     codex)
       if [ "$kind" = secondmate ]; then
         printf '%s' 'codex __MODELFLAG____EFFORTFLAG__--dangerously-bypass-approvals-and-sandbox "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
@@ -2574,6 +2581,93 @@ EOF
   esac
 fi
 
+# macOS seatbelt grant for the crewmate's own status writes.
+#
+# Meta-packaged harnesses launch through a wrapper that runs the agent under
+# `sandbox-exec -f <root>/os/mac/profile.sb`. That profile denies by default and
+# its writable set is the launch working directory, the temp roots, ~/Library,
+# ~/.<dotdir>, the git common dir the wrapper adds for worktrees, and up to ten
+# ADDITIONAL_DIR_N subpaths filled from `permissions.additionalDirectories`. A
+# firstmate home outside all of those - the ordinary ~/firstmate case - denies
+# every write under state/ with EPERM even though the directory is
+# user-writable, which silences the crewmate's status appends, its turn-end
+# touch, and its busy-state record at once. The git common dir already being
+# granted is why the same worker can still commit and push from inside the home.
+#
+# The grant is this home's state directory and nothing wider. The profile can
+# only express `(subpath ...)`, and firstmate's own hook contract needs
+# directory-level writes there - an atomic `mv` onto state/<id>.busy-state and a
+# `mkdir` lock - so no narrower grant can express what the worker needs.
+# docs/verification/runtime-backends.md carries the dated per-harness evidence.
+#
+# Both halves of the trigger are structural rather than platform strings: the
+# wrapper only sandboxes where it can spawn sandbox-exec, and only a
+# sandbox-wrapping install ships the seatbelt profile. A harness with no profile
+# - an upstream build, or any non-Meta install - takes no grant and launches
+# exactly as before.
+resolve_real_path() {  # <path>
+  local p=$1 dir link
+  while [ -L "$p" ]; do
+    link=$(readlink "$p") || return 1
+    case "$link" in /*) p=$link ;; *) p="$(dirname "$p")/$link" ;; esac
+  done
+  dir=$(cd "$(dirname "$p")" 2>/dev/null && pwd -P) || return 1
+  printf '%s/%s\n' "${dir%/}" "$(basename "$p")"
+}
+
+# Identify a sandbox-wrapping harness by the seatbelt profile its install ships
+# rather than by an install path this script would have to hardcode. No profile
+# means the harness runs unwrapped and needs no grant.
+meta_sandbox_root() {  # <command-name>
+  local bin real dir
+  bin=$(command -v "$1" 2>/dev/null) || return 1
+  real=$(resolve_real_path "$bin") || return 1
+  dir=$(dirname "$real")
+  while [ -n "$dir" ] && [ "$dir" != / ]; do
+    if [ -f "$dir/os/mac/profile.sb" ]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+    dir=$(dirname "$dir")
+  done
+  return 1
+}
+
+SBX_SETTINGS=''
+SBX_GRANT_FILE="$STATE_REAL/$ID.sandbox-grant.json"
+# A relaunch onto a different harness must not leave the previous incarnation's
+# grant behind. Anything this cannot clear is left for the write below to refuse
+# on, rather than aborting the spawn here with no explanation.
+rm -f "$SBX_GRANT_FILE" 2>/dev/null || true
+if command -v sandbox-exec >/dev/null 2>&1 && meta_sandbox_root "$HARNESS" >/dev/null 2>&1; then
+  case "$HARNESS" in
+    claude)
+      # Verified: the wrapper reads permissions.additionalDirectories out of a
+      # --settings file into ADDITIONAL_DIR_N, and the worktree's own
+      # .claude/settings.local.json hooks keep loading alongside it. The grant
+      # file lives in state/ so nothing is written into the project worktree.
+      printf '{"permissions":{"additionalDirectories":["%s"]}}\n' \
+        "$(json_escape "$STATE_REAL")" > "$SBX_GRANT_FILE" || {
+        echo "error: cannot write the sandbox status grant at $SBX_GRANT_FILE; the" \
+             "worker could not report status, so refusing to spawn $ID" >&2
+        exit 1
+      }
+      [ -s "$SBX_GRANT_FILE" ] || {
+        echo "error: the sandbox status grant at $SBX_GRANT_FILE is empty; the" \
+             "worker could not report status, so refusing to spawn $ID" >&2
+        exit 1
+      }
+      SBX_SETTINGS="--settings $(shell_quote "$SBX_GRANT_FILE") "
+      ;;
+    *)
+      echo "warning: $HARNESS launches under its own sandbox wrapper and firstmate" \
+           "has no verified grant route for it, so this worker cannot write" \
+           "$STATE_REAL/$ID.status; its status, turn-end, and busy-state signals" \
+           "will be refused and it will look silent rather than stuck" >&2
+      ;;
+  esac
+fi
+
 # Delivery posture recorded in meta so fm-teardown's safety check and the
 # validate/merge stages can branch on it. A ship task carries the explicit
 # per-task decision validated above; a secondmate's posture is fixed; a scout
@@ -2714,6 +2808,7 @@ sq_opinput=$(shell_quote "$FM_ROOT/bin/fm-operational-input.sh")
 sq_worktree=$(shell_quote "$WT")
 MODELFLAG=$(model_flag_for_harness "$HARNESS" "$MODEL")
 EFFORTFLAG=$(effort_flag_for_harness "$HARNESS" "$EFFORT")
+LAUNCH=${LAUNCH//__SBXSETTINGS__/$SBX_SETTINGS}
 LAUNCH=${LAUNCH//__MODELFLAG__/$MODELFLAG}
 LAUNCH=${LAUNCH//__EFFORTFLAG__/$EFFORTFLAG}
 LAUNCH=${LAUNCH//__BRIEF__/$sq_brief}

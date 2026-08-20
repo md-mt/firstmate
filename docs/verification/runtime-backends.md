@@ -206,6 +206,40 @@ Cursor is deliberately outside this cursor-anchored empty-composer matrix becaus
 
 `zellij action dump-screen --pane-id <id> --ansi` was verified at zellij 0.44.0 to preserve ANSI styling (real Claude Code rendered inside a zellij pane dumped `ESC[m` `❯` U+00A0 for its idle composer row), which is the capability the zellij composer classifier reads.
 
+## Sandbox status-write grant
+
+A Meta-packaged harness runs under `sandbox-exec -f <root>/os/mac/profile.sb`, applied by the install's launcher rather than by the agent CLI.
+That profile is `(deny default)` and its writable set is the launch working directory, the temp roots, `~/Library`, `~/.<dotdir>`, the git worktree common dir the launcher adds, and up to ten `ADDITIONAL_DIR_N` subpaths the launcher fills from `permissions.additionalDirectories`.
+A firstmate home outside all of those denies every write under `state/` with `EPERM`, which refuses a crewmate's status appends, its `state/<id>.turn-ended` touch, and its `state/<id>.busy-state` record at once, while the pre-granted git common dir still lets the same worker commit and push.
+`bin/fm-spawn.sh` therefore launches `claude` with a `--settings` grant naming this home's `state/` directory.
+The grant is a directory rather than one file because the profile can only express `(subpath ...)`, and because firstmate's own hook contract needs directory-level writes there - an atomic `mv` onto `state/<id>.busy-state` and a `mkdir` lock.
+
+Verified on 2026-08-20 on macOS 25.6.0 arm64 against Claude Code at Meta 2.1.234, with the scratch home placed in `$HOME` so it sits outside every default writable root.
+The writes ride a Stop hook, so the verdict is the sandbox's rather than the model's.
+
+```sh
+FM_SANDBOX_GRANT_LIVE=1 tests/fm-spawn-sandbox-grant-live-e2e.test.sh
+```
+
+Observed output:
+
+```text
+ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.234 (Claude Code) ): an ungranted state write is refused (the hazard is real)
+ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.234 (Claude Code) ): the --settings grant makes the task's status file writable
+ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.234 (Claude Code) ): the grant stays scoped to state/ and leaves data/ refused
+# codex: sandbox-wrapped, but firstmate has no verified grant route for it; fm-spawn warns at spawn time instead of launching a silent worker
+# opencode: sandbox-wrapped, but firstmate has no verified grant route for it; fm-spawn warns at spawn time instead of launching a silent worker
+# pi: sandbox-wrapped, but firstmate has no verified grant route for it; fm-spawn warns at spawn time instead of launching a silent worker
+# muse: sandbox-wrapped, but firstmate has no verified grant route for it; fm-spawn warns at spawn time instead of launching a silent worker
+ok - live sandbox status-grant guard verified 1 harness(es)
+```
+
+Codex, OpenCode, Pi, and Muse ship a byte-identical `os/mac/profile_common.sb` (sha256 prefix `6847910f8cc513fc`, ten `ADDITIONAL_DIR_N` slots) and are denied identically, so the mechanism is fleet-wide rather than Claude-specific.
+The route that works for Claude does not carry to them: at codex-cli 0.147.0 a `<cwd>/.claude/settings.json` grant left the write refused, matching its ungranted baseline, and `--settings` is not a flag those CLIs accept.
+Those adapters therefore take no grant and `bin/fm-spawn.sh` warns at spawn time; their grant route remains unknown and is follow-up work.
+Two Claude-side routes were also measured and rejected: `--add-dir` is forwarded only to the inner CLI and never reaches the launcher's profile, and an `additionalDirectories` entry naming a file rather than a directory is refused.
+This guard is the refresh command after an upgrade to any wrapped harness; rerun it and update the versions above rather than trusting this section across releases.
+
 ## Herdr
 
 The compatibility floor is protocol 14.
