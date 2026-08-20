@@ -45,4 +45,10 @@ fm_pr_regular_destination_on_device_or_absent "$TRUST" "$TRUST_DEVICE" || exit 1
 mv -f -- "$TMP" "$TRUST" || exit 1
 TMP=
 fm_custom_check_registered "$STATE" "$ID" || { rm -f -- "$TRUST"; exit 1; }
+# Drop any pre-relocation record still sitting beside the script. It is never
+# promoted to the live location on purpose: state/ is writable to a
+# sandbox-wrapped worker, so a record found there is exactly what this binding
+# exists to distrust. Registering afresh is the supported recovery, and this
+# keeps the stale copy from outliving it.
+rm -f -- "$STATE/$ID.check-trust"
 printf 'registered: state/%s.check.sh\n' "$ID"

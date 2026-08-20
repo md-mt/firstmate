@@ -55,10 +55,16 @@ SH
   printf '%s\n' "$fakebin"
 }
 
-# A sandbox-wrapping install: the harness on PATH is a symlink into
-# <root>/os/, and <root>/os/mac/profile.sb is the seatbelt profile that marks
-# the install as wrapped. Mirrors the real layout so the resolver's symlink
-# walk is exercised rather than assumed.
+# A sandbox-wrapping install: the harness on PATH is a symlink into <root>/os/,
+# and <root>/os/mac/profile.sb is the seatbelt profile that marks the install as
+# wrapped. Mirrors the real layout so the resolver's symlink walk is exercised
+# rather than assumed.
+#
+# The stub also imitates the one launcher behaviour fm-spawn reads back: it
+# execs `sandbox-exec` with its own injected `--settings <inline JSON>` layer and
+# with one ADDITIONAL_DIR_N slot per directory named in any `--settings` file it
+# was handed. That is what lets the merge and the slot check be covered here
+# rather than only against a real harness.
 install_wrapped_harness() {
   local case_dir=$1 fakebin=$2 tool=$3 root
   root="$case_dir/launcher"
@@ -66,7 +72,31 @@ install_wrapped_harness() {
   printf '%s\n' '(version 1)' '(deny default)' > "$root/os/mac/profile.sb"
   cat > "$root/os/$tool" <<'SH'
 #!/usr/bin/env bash
-exit 0
+# Fake Meta launcher: compose a sandbox-exec command the way the real one does.
+set -u
+settings_file=
+prev=
+for a in "$@"; do
+  [ "$prev" = "--settings" ] && settings_file=$a
+  prev=$a
+done
+args=""
+n=0
+if [ -n "$settings_file" ] && [ -f "$settings_file" ]; then
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    [ "$n" -lt "${FM_FAKE_LAUNCHER_SLOTS:-10}" ] || break
+    args="$args -D ADDITIONAL_DIR_$n=$d"
+    n=$((n + 1))
+  done <<EOF
+$(sed 's/.*"additionalDirectories":\[//; s/\].*//; s/","/\
+/g; s/"//g' "$settings_file" 2>/dev/null)
+EOF
+fi
+exec sandbox-exec$args \
+  -f /dev/null \
+  inner-cli --settings '{"cleanupPeriodDays":15,"effortLevel":"high","fastMode":false,"model":"fake-opus[1m]"}' \
+  "$@"
 SH
   chmod +x "$root/os/$tool"
   ln -sf "$root/os/$tool" "$fakebin/$tool"
@@ -127,37 +157,11 @@ run_spawn() {
 
 state_real() { (cd "$1/state" && pwd -P); }
 
+grant_file() { printf '%s/data/sandbox-grants/%s.json\n' "$1" "$2"; }
 wt_settings() { printf '%s/.claude/settings.json\n' "$1"; }
 
-# fm-spawn refreshes a pooled worktree from its base before launching and
-# refuses a dirty one, so a settings file only reaches the grant step if it is
-# either git-ignored or committed in that base. These two helpers build exactly
-# those shapes; anything else would be testing a state a real spawn cannot be in.
-seed_ignored_settings() {  # <worktree> <json>
-  local wt=$1 json=$2 excl
-  mkdir -p "$wt/.claude"
-  printf '%s\n' "$json" > "$(wt_settings "$wt")"
-  excl=$(git -C "$wt" rev-parse --git-path info/exclude)
-  mkdir -p "$(dirname "$excl")"
-  printf '%s\n' '.claude/settings.json' >> "$excl"
-}
-
-seed_tracked_settings() {  # <repo> <worktree> <json>
-  local repo=$1 wt=$2 json=$3 base
-  base=$(git -C "$repo" symbolic-ref --short HEAD)
-  mkdir -p "$repo/.claude"
-  printf '%s\n' "$json" > "$repo/.claude/settings.json"
-  git -C "$repo" add .claude/settings.json >/dev/null 2>&1
-  git -C "$repo" -c user.email=t@example.com -c user.name=t \
-    commit -q -m "track claude settings" >/dev/null 2>&1
-  # The base refresh resets the pooled worktree to origin, so the commit has to
-  # be there too or it is discarded before the grant step ever sees the file.
-  git -C "$repo" push -q origin "$base" >/dev/null 2>&1
-  git -C "$wt" merge --ff-only -q "$base" >/dev/null 2>&1
-}
-
 test_wrapped_claude_takes_a_state_scoped_grant() {
-  local rec id out status settings launch real
+  local rec id out status grant real
   id=sbx-grant-claude-a1
   rec=$(make_case sbx-claude claude "$id")
   read_case_record "$rec"
@@ -168,102 +172,133 @@ test_wrapped_claude_takes_a_state_scoped_grant() {
   status=$?
   expect_code 0 "$status" "a wrapped claude spawn should succeed"
 
-  settings=$(wt_settings "$WT_DIR")
-  [ -f "$settings" ] || fail "no sandbox grant written at $settings"
+  grant=$(grant_file "$HOME_DIR" "$id")
+  [ -f "$grant" ] || fail "no sandbox grant written at $grant"
   real=$(state_real "$HOME_DIR")
-  assert_grep "\"additionalDirectories\":[\"$real\"]" "$settings" \
-    "grant must name the resolved state directory"
-  assert_grep "\"additionalDirectories\":[\"$real\"]" \
-    "$HOME_DIR/state/$id.sandbox-grant.json" "the grant record must name the same directory"
-  pass "a wrapped claude spawn grants its state directory through the worktree settings file"
+  assert_grep "$real" "$grant" "grant must name the resolved state directory"
+  assert_contains "$(cat "$LAUNCH_LOG")" "--settings '$grant'" \
+    "the launch must carry the grant file"
+  pass "a wrapped claude spawn grants its state directory from a file under data/"
 }
 
-test_grant_never_rides_the_launch_command() {
-  local rec id launch
-  id=sbx-grant-launch-a1b
-  rec=$(make_case sbx-launch claude "$id")
+test_grant_never_lands_where_a_worker_can_write() {
+  local rec id grant
+  id=sbx-grant-placement-a1b
+  rec=$(make_case sbx-placement claude "$id")
   read_case_record "$rec"
   enable_sandbox_exec "$FAKEBIN_DIR"
   install_wrapped_harness "$CASE_DIR" "$FAKEBIN_DIR" claude
 
   run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" >/dev/null
-  launch=$(cat "$LAUNCH_LOG")
-  # The wrapper forwards a --settings argument to the agent CLI, where a second
-  # occurrence replaces the first outright and silently drops the wrapper's own
-  # effort level and model overrides. The grant must not be that second one.
-  assert_not_contains "$launch" "--settings" \
-    "the grant must not ride the launch command, which would displace the wrapper settings layer"
-  pass "the grant never rides the launch command"
+
+  # The seatbelt grants the worker its worktree and, through this very grant,
+  # state/. A grant file in either is a grant channel: the worker edits it, the
+  # file outlives the task, and the next launch into that worktree runs wider.
+  # data/ is the only nearby place no sandboxed worker can write.
+  grant=$(grant_file "$HOME_DIR" "$id")
+  [ -f "$grant" ] || fail "fixture produced no grant to place"
+  [ -e "$(wt_settings "$WT_DIR")" ] &&
+    fail "the grant must not be written into the worktree, which the worker can write"
+  [ -e "$HOME_DIR/state/$id.sandbox-grant.json" ] &&
+    fail "the grant must not be written into state/, which this grant makes writable"
+  case "$grant" in
+    "$HOME_DIR"/data/*) ;;
+    *) fail "the grant must live under data/, got $grant" ;;
+  esac
+  pass "the grant file lives under data/, never in the worktree or state/"
 }
 
-test_existing_untracked_settings_are_preserved() {
-  local rec id settings real
-  id=sbx-grant-merge-a1c
-  rec=$(make_case sbx-merge claude "$id")
+test_grant_is_rewritten_not_merged_each_spawn() {
+  local rec id grant
+  id=sbx-grant-rewrite-a1c
+  rec=$(make_case sbx-rewrite claude "$id")
   read_case_record "$rec"
   enable_sandbox_exec "$FAKEBIN_DIR"
   install_wrapped_harness "$CASE_DIR" "$FAKEBIN_DIR" claude
-  command -v jq >/dev/null 2>&1 || { pass "merge case skipped: jq absent"; return 0; }
-  seed_ignored_settings "$WT_DIR" \
-    '{"permissions":{"additionalDirectories":["/already/here"]},"cleanupPeriodDays":9}'
+  run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" >/dev/null
+  grant=$(grant_file "$HOME_DIR" "$id")
+
+  # Simulate an entry arriving from anywhere other than this script. A rewrite
+  # drops it; a merge would honour it and hand it to the next launch.
+  printf '%s\n' '{"permissions":{"additionalDirectories":["/planted/by/someone/else"]}}' > "$grant"
+  run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" >/dev/null 2>&1
+  assert_no_grep "/planted/by/someone/else" "$grant" \
+    "each spawn must rewrite the grant, never carry forward an entry it did not write"
+  assert_grep "$(state_real "$HOME_DIR")" "$grant" "the rewritten grant must still grant state/"
+  pass "every spawn rewrites the grant instead of honouring entries it did not write"
+}
+
+test_legacy_state_grant_is_removed() {
+  local rec id legacy
+  id=sbx-grant-legacy-a1d
+  rec=$(make_case sbx-legacy claude "$id")
+  read_case_record "$rec"
+  enable_sandbox_exec "$FAKEBIN_DIR"
+  install_wrapped_harness "$CASE_DIR" "$FAKEBIN_DIR" claude
+  legacy="$HOME_DIR/state/$id.sandbox-grant.json"
+  printf '%s\n' '{"permissions":{"additionalDirectories":["/stale"]}}' > "$legacy"
 
   run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" >/dev/null
-  settings=$(wt_settings "$WT_DIR")
-  real=$(state_real "$HOME_DIR")
-  assert_grep "/already/here" "$settings" "an existing granted directory must survive the merge"
-  assert_grep "cleanupPeriodDays" "$settings" "unrelated settings keys must survive the merge"
-  assert_grep "$real" "$settings" "the state directory must be added by the merge"
-  pass "an existing untracked settings file keeps its own entries and keys"
+  [ -e "$legacy" ] &&
+    fail "a pre-relocation grant record inside state/ must not be left behind"
+  pass "a pre-relocation grant record inside state/ is removed"
 }
 
-test_tracked_settings_fall_back_loudly_and_stay_unmodified() {
-  local rec id out launch settings before after
-  id=sbx-grant-tracked-a1d
-  rec=$(make_case sbx-tracked claude "$id")
+test_grant_carries_the_wrapper_settings_layer() {
+  local rec id grant
+  id=sbx-grant-layer-a1e
+  rec=$(make_case sbx-layer claude "$id")
   read_case_record "$rec"
   enable_sandbox_exec "$FAKEBIN_DIR"
   install_wrapped_harness "$CASE_DIR" "$FAKEBIN_DIR" claude
-  seed_tracked_settings "$PROJ_DIR" "$WT_DIR" '{"hooks":{}}'
-  settings=$(wt_settings "$WT_DIR")
-  git -C "$WT_DIR" ls-files --error-unmatch .claude/settings.json >/dev/null 2>&1 ||
-    fail "fixture did not track .claude/settings.json"
-  before=$(cat "$settings")
+  command -v jq >/dev/null 2>&1 ||
+    fail "jq is required to exercise the wrapper-layer merge"
 
-  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
-  after=$(cat "$settings")
-  [ "$before" = "$after" ] || fail "a tracked settings file must never be modified"
-  [ -z "$(git -C "$WT_DIR" status --porcelain .claude/settings.json)" ] ||
-    fail "a tracked settings file must not be left dirty in the task copy"
-  assert_contains "$out" "tracks .claude/settings.json" \
-    "the fallback must name why it could not use the settings file"
-  assert_contains "$out" "effort level" \
-    "the fallback must name the wrapper settings layer it costs"
-  launch=$(cat "$LAUNCH_LOG")
-  assert_contains "$launch" "--settings" "the fallback must still deliver the grant"
-  pass "a tracked settings file is left alone and the fallback says what it costs"
+  run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" >/dev/null
+  grant=$(grant_file "$HOME_DIR" "$id")
+
+  # The agent CLI takes the last --settings and replaces rather than merges, so
+  # the grant file has to carry the launcher's own layer as well as the grant or
+  # a granted worker silently loses its effort level and model overrides.
+  assert_grep 'effortLevel' "$grant" \
+    "the grant must carry the launcher's own settings layer, not just the grant"
+  assert_grep "$(state_real "$HOME_DIR")" "$grant" \
+    "merging the launcher's layer must not lose the granted directory"
+  pass "the grant carries the launcher's settings layer alongside the granted directory"
 }
 
-test_tracked_settings_carrying_the_grant_need_no_fallback() {
-  local rec id out launch settings real
-  id=sbx-grant-tracked-ok-a1e
-  rec=$(make_case sbx-tracked-ok claude "$id")
+test_grant_that_reaches_no_slot_refuses_the_spawn() {
+  local rec id out status excl
+  id=sbx-grant-noslot-a1f
+  rec=$(make_case sbx-noslot claude "$id")
   read_case_record "$rec"
   enable_sandbox_exec "$FAKEBIN_DIR"
   install_wrapped_harness "$CASE_DIR" "$FAKEBIN_DIR" claude
-  command -v jq >/dev/null 2>&1 || { pass "tracked-grant case skipped: jq absent"; return 0; }
-  real=$(state_real "$HOME_DIR")
-  seed_tracked_settings "$PROJ_DIR" "$WT_DIR" \
-    "$(printf '{"permissions":{"additionalDirectories":["%s"]}}' "$real")"
-  git -C "$WT_DIR" ls-files --error-unmatch .claude/settings.json >/dev/null 2>&1 ||
-    fail "fixture did not track .claude/settings.json"
 
-  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
-  launch=$(cat "$LAUNCH_LOG")
-  assert_not_contains "$launch" "--settings" \
-    "a tracked file already carrying the grant needs no command-line fallback"
-  assert_not_contains "$out" "tracks .claude/settings.json" \
-    "no fallback warning belongs on a tracked file that already grants the directory"
-  pass "a tracked settings file that already carries the grant is used as is"
+  # The launcher merges every additionalDirectories source into a fixed number of
+  # slots and drops the overflow silently, which would leave a worker unable to
+  # say anything at all. A crowded task-copy settings file is what makes that
+  # reachable, and is also what makes fm-spawn pay for the authoritative check.
+  mkdir -p "$WT_DIR/.claude"
+  python3 - "$(wt_settings "$WT_DIR")" <<'PYEOF'
+import json, sys
+json.dump({"permissions": {"additionalDirectories": [f"/crowd/{n}" for n in range(9)]}},
+          open(sys.argv[1], "w"))
+PYEOF
+  # Keep the pooled copy clean, or fm-spawn refuses to refresh its base long
+  # before it reaches the grant. A project that ignores this file is the shape
+  # that reaches the grant step carrying its own entries.
+  excl=$(git -C "$WT_DIR" rev-parse --git-path info/exclude)
+  mkdir -p "$(dirname "$excl")"
+  printf '%s\n' '.claude/settings.json' >> "$excl"
+  out=$(FM_FAKE_LAUNCHER_SLOTS=0 \
+    run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
+  status=$?
+  [ "$status" -eq 0 ] && fail "a grant that reaches no sandbox slot must not launch a worker"
+  assert_contains "$out" "no sandbox slot" \
+    "the refusal must say the grant never reached a writable slot"
+  [ -s "$LAUNCH_LOG" ] && fail "no launch may be sent once the grant is known not to apply"
+  pass "a grant that reaches no sandbox slot refuses the spawn"
 }
 
 test_grant_is_scoped_to_state_and_not_the_home() {
@@ -275,7 +310,7 @@ test_grant_is_scoped_to_state_and_not_the_home() {
   install_wrapped_harness "$CASE_DIR" "$FAKEBIN_DIR" claude
 
   run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" >/dev/null
-  grant=$(wt_settings "$WT_DIR")
+  grant=$(grant_file "$HOME_DIR" "$id")
   home_real=$(cd "$HOME_DIR" && pwd -P)
   state_dir=$(state_real "$HOME_DIR")
 
@@ -299,7 +334,7 @@ test_teardown_removes_the_grant_record() {
   install_wrapped_harness "$CASE_DIR" "$FAKEBIN_DIR" claude
 
   run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" >/dev/null
-  grant="$HOME_DIR/state/$id.sandbox-grant.json"
+  grant=$(grant_file "$HOME_DIR" "$id")
   [ -f "$grant" ] || fail "fixture did not produce a grant record to tear down"
 
   # The record is durable state that outlives the task, and its removal is one
@@ -356,6 +391,43 @@ test_custom_check_trust_is_not_forgeable_from_the_granted_directory() {
   pass "the custom-check trust binding lives outside the granted directory and survives a swap"
 }
 
+test_teardown_refuses_an_unsafe_trust_record() {
+  local rec id state trust out status
+  id=sbx-grant-trustrefuse-a9
+  rec=$(make_case sbx-trustrefuse claude "$id")
+  read_case_record "$rec"
+  enable_sandbox_exec "$FAKEBIN_DIR"
+  install_wrapped_harness "$CASE_DIR" "$FAKEBIN_DIR" claude
+  run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" >/dev/null
+
+  state="$HOME_DIR/state"
+  printf '#!/usr/bin/env bash\nprintf "ready\\n"\n' > "$state/$id.check.sh"
+  chmod 0700 "$state/$id.check.sh"
+  FM_ROOT_OVERRIDE='' FM_HOME="$HOME_DIR" FM_STATE_OVERRIDE="$state" \
+    "$ROOT/bin/fm-check-register.sh" "$id" >/dev/null 2>&1 ||
+    fail "could not register the custom check fixture"
+  trust="$(cd "$HOME_DIR" && pwd -P)/data/check-trust/$id.check-trust"
+  [ -f "$trust" ] || fail "fixture produced no trust record"
+
+  # Teardown validates the relocated record against its own directory's device
+  # and privacy before removing task state. A world-readable record is the
+  # cheapest way to make that check fail; teardown must preserve state and say
+  # so rather than deleting records it could not vouch for.
+  chmod 0644 "$trust"
+  out=$(FM_ROOT_OVERRIDE='' FM_HOME="$HOME_DIR" \
+    FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$HOME_DIR/data" \
+    FM_PROJECTS_OVERRIDE="$HOME_DIR/projects" FM_CONFIG_OVERRIDE="$HOME_DIR/config" \
+    PATH="$FAKEBIN_DIR:$PATH" \
+    "$ROOT/bin/fm-teardown.sh" "$id" --force 2>&1)
+  status=$?
+  [ "$status" -eq 0 ] && fail "teardown accepted an unsafe custom check trust record"
+  assert_contains "$out" "unsafe custom check trust record" \
+    "the refusal must name the trust record it could not vouch for"
+  [ -f "$state/$id.check.sh" ] ||
+    fail "a refused teardown must preserve the task's check artifacts"
+  pass "teardown refuses an unsafe custom check trust record and preserves task state"
+}
+
 test_unwrapped_harness_takes_no_grant() {
   local rec id launch
   id=sbx-grant-plain-a3
@@ -365,9 +437,9 @@ test_unwrapped_harness_takes_no_grant() {
   install_plain_harness "$CASE_DIR" "$FAKEBIN_DIR" claude
 
   run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" >/dev/null
-  [ -f "$HOME_DIR/state/$id.sandbox-grant.json" ] &&
+  [ -e "$(grant_file "$HOME_DIR" "$id")" ] &&
     fail "an unwrapped harness must not take a sandbox grant"
-  [ -f "$(wt_settings "$WT_DIR")" ] &&
+  [ -e "$(wt_settings "$WT_DIR")" ] &&
     fail "an unwrapped harness must not have a settings file written for it"
   launch=$(cat "$LAUNCH_LOG")
   assert_not_contains "$launch" "--settings" "unwrapped launch must not carry --settings"
@@ -389,8 +461,8 @@ test_wrapped_non_claude_warns_instead_of_going_silent() {
     "the warning must name the status file the worker cannot write"
   launch=$(cat "$LAUNCH_LOG")
   assert_not_contains "$launch" "--settings" "codex must not be given claude's flag"
-  [ -f "$(wt_settings "$WT_DIR")" ] &&
-    fail "a harness with no verified route must not have a settings file written for it"
+  [ -e "$(grant_file "$HOME_DIR" "$id")" ] &&
+    fail "a harness with no verified route must not take a grant"
   pass "a wrapped harness with no verified route warns instead of going silent"
 }
 
@@ -401,8 +473,8 @@ test_unwritable_grant_refuses_the_spawn() {
   read_case_record "$rec"
   enable_sandbox_exec "$FAKEBIN_DIR"
   install_wrapped_harness "$CASE_DIR" "$FAKEBIN_DIR" claude
-  # Occupy the grant record path with a directory so the write cannot succeed.
-  mkdir -p "$HOME_DIR/state/$id.sandbox-grant.json"
+  # Occupy the grant path with a directory so the write cannot succeed.
+  mkdir -p "$(grant_file "$HOME_DIR" "$id")"
 
   out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
   status=$?
@@ -414,13 +486,15 @@ test_unwritable_grant_refuses_the_spawn() {
 }
 
 test_wrapped_claude_takes_a_state_scoped_grant
-test_grant_never_rides_the_launch_command
+test_grant_never_lands_where_a_worker_can_write
+test_grant_is_rewritten_not_merged_each_spawn
+test_legacy_state_grant_is_removed
+test_grant_carries_the_wrapper_settings_layer
+test_grant_that_reaches_no_slot_refuses_the_spawn
 test_grant_is_scoped_to_state_and_not_the_home
 test_teardown_removes_the_grant_record
-test_existing_untracked_settings_are_preserved
-test_tracked_settings_fall_back_loudly_and_stay_unmodified
-test_tracked_settings_carrying_the_grant_need_no_fallback
 test_custom_check_trust_is_not_forgeable_from_the_granted_directory
+test_teardown_refuses_an_unsafe_trust_record
 test_unwrapped_harness_takes_no_grant
 test_wrapped_non_claude_warns_instead_of_going_silent
 test_unwritable_grant_refuses_the_spawn

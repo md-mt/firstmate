@@ -2598,10 +2598,14 @@ fi
 # only express `(subpath ...)`, and firstmate's own hook contract needs
 # directory-level writes there - an atomic `mv` onto state/<id>.busy-state and a
 # `mkdir` lock - so no narrower grant can express what the worker needs.
-# docs/verification/runtime-backends.md carries the dated per-harness evidence.
 #
-# Only nine of the ten slots are available to a worktree launch, because the
-# wrapper spends the first on the git common dir, and this grant takes one more.
+# WHERE the grant lives is a safety property, not a convenience. It is written
+# under data/, which no worker can write, and never inside the worktree or
+# state/, both of which the seatbelt grants the worker. A grant file a worker
+# can edit is a grant channel: the worker adds a directory, the file outlives
+# its task, and the next launch into that worktree widens the sandbox for
+# whoever gets it. data/sandbox-grants/ is rewritten from scratch by this script
+# on every spawn and is unreachable from inside any sandboxed worker.
 #
 # The profile lookup is the real discriminator: only a sandbox-wrapping install
 # ships one, so an upstream or otherwise unwrapped harness takes no grant and
@@ -2637,86 +2641,167 @@ meta_sandbox_root() {  # <command-name>
   return 1
 }
 
-SBX_SETTINGS=''
-SBX_GRANT_FILE="$STATE_REAL/$ID.sandbox-grant.json"
-SBX_WT_SETTINGS="$WT/.claude/settings.json"
-# A relaunch onto a different harness must not leave the previous incarnation's
-# grant behind. Anything this cannot clear is left for the write below to refuse
-# on, rather than aborting the spawn here with no explanation.
-rm -f "$SBX_GRANT_FILE" 2>/dev/null || true
-
-# Write the grant into the worktree settings file the wrapper reads, preserving
-# whatever that file already carried. Returns 1 without touching anything when
-# the merge cannot be done safely.
-sandbox_grant_write_worktree_settings() {  # <target-dir>
-  local target=$1 tmp doc
-  mkdir -p "$WT/.claude" 2>/dev/null || return 1
-  if [ -e "$SBX_WT_SETTINGS" ] || [ -L "$SBX_WT_SETTINGS" ]; then
-    [ -f "$SBX_WT_SETTINGS" ] && [ ! -L "$SBX_WT_SETTINGS" ] || return 1
-    if git -C "$WT" ls-files --error-unmatch .claude/settings.json >/dev/null 2>&1; then
-      # Never edit a file the project tracks: the worker's own commit would
-      # sweep it up, and teardown's uncommitted-work check would then refuse to
-      # return the copy. Such a project can carry the grant itself, so accept it
-      # when it already does and leave the caller to fall back when it does not.
-      command -v jq >/dev/null 2>&1 || return 1
-      jq -e --arg d "$target" \
-        '((.permissions.additionalDirectories // []) | index($d)) != null' \
-        "$SBX_WT_SETTINGS" >/dev/null 2>&1 || return 1
-      return 0
-    fi
-    command -v jq >/dev/null 2>&1 || return 1
-    tmp="$SBX_WT_SETTINGS.fm-tmp.$$"
-    jq --arg d "$target" \
-      '.permissions //= {} | .permissions.additionalDirectories =
-         ((.permissions.additionalDirectories // []) + [$d] | unique)' \
-      "$SBX_WT_SETTINGS" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
-    [ -s "$tmp" ] || { rm -f "$tmp"; return 1; }
-    mv -f "$tmp" "$SBX_WT_SETTINGS" || { rm -f "$tmp"; return 1; }
-  else
-    doc='{"permissions":{"additionalDirectories":["'"$(json_escape "$target")"'"]}}'
-    printf '%s\n' "$doc" > "$SBX_WT_SETTINGS" || return 1
-    [ -s "$SBX_WT_SETTINGS" ] || return 1
-  fi
-  exclude_path '.claude/settings.json'
+# Run the harness far enough for the wrapper to compose its sandbox invocation,
+# with sandbox-exec shimmed onto PATH so the composed argv is captured instead of
+# executed. Nothing runs under the shim: it records and exits. Prints the argv.
+sandbox_capture_launch_argv() {  # <worktree> [extra harness args...]
+  local wt=$1 shim log out
+  shift
+  shim=$(mktemp -d "${TMPDIR:-/tmp}/fm-sbxcap.XXXXXX") || return 1
+  log="$shim/argv"
+  # shellcheck disable=SC2016  # deliberate: these expand in the shim, not here
+  {
+    printf '%s\n' '#!/bin/sh'
+    printf '%s\n' 'printf "%s\n" "$*" > "$FM_SBX_CAPTURE_LOG"'
+    printf '%s\n' 'exit 0'
+  } > "$shim/sandbox-exec" || { rm -rf "$shim"; return 1; }
+  chmod 0700 "$shim/sandbox-exec" || { rm -rf "$shim"; return 1; }
+  ( cd "$wt" && PATH="$shim:$PATH" FM_SBX_CAPTURE_LOG="$log" \
+      claude --version "$@" >/dev/null 2>&1 ) || true
+  out=$(cat "$log" 2>/dev/null) || true
+  rm -rf "$shim"
+  [ -n "$out" ] || return 1
+  printf '%s\n' "$out"
 }
+
+# The settings object the wrapper injects for the agent CLI, lifted out of the
+# captured argv. The CLI takes the LAST --settings and replaces rather than
+# merges, so a grant handed over as a bare file would drop this layer along with
+# its effort level and model overrides; merging the grant into a copy of it is
+# what keeps the launched worker configured the way an ungranted one would be.
+sandbox_wrapper_settings() {  # <captured-argv>
+  local argv=$1 rest
+  case "$argv" in *'--settings {'*) ;; *) return 1 ;; esac
+  rest=${argv#*--settings }
+  printf '%s' "$rest" | awk '
+    BEGIN { depth = 0 }
+    {
+      for (i = 1; i <= length($0); i++) {
+        c = substr($0, i, 1)
+        if (c == "{") depth++
+        else if (c == "}") {
+          depth--
+          if (depth == 0) { print substr($0, 1, i); exit }
+        }
+      }
+    }'
+}
+
+# The capture costs a full harness start (measured at several seconds), which is
+# far too much to pay on every spawn, and the layer only changes when the harness
+# does. Cache it against the launcher binary's own identity so the probe runs
+# once per installed build. The cache lives beside the grants, under data/, so no
+# worker can seed it.
+sandbox_wrapper_settings_cached() {  # <worktree> <launcher-root>
+  local wt=$1 root=$2 cache key line argv wrapper bin mtime
+  cache="$SBX_GRANT_DIR/.wrapper-settings"
+  bin=$(command -v claude 2>/dev/null) || return 1
+  mtime=$(stat -f %m "$root/os/mac/profile.sb" 2>/dev/null \
+    || stat -c %Y "$root/os/mac/profile.sb" 2>/dev/null) || return 1
+  key="$bin:$root:$mtime"
+  if [ -f "$cache" ]; then
+    IFS= read -r line < "$cache" || line=
+    if [ "$line" = "$key" ]; then
+      wrapper=$(sed -n '2p' "$cache")
+      [ -n "$wrapper" ] && { printf '%s\n' "$wrapper"; return 0; }
+    fi
+  fi
+  argv=$(sandbox_capture_launch_argv "$wt") || return 1
+  wrapper=$(sandbox_wrapper_settings "$argv") || return 1
+  [ -n "$wrapper" ] || return 1
+  printf '%s\n%s\n' "$key" "$wrapper" > "$cache" 2>/dev/null || true
+  printf '%s\n' "$wrapper"
+}
+
+SBX_SETTINGS=''
+SBX_GRANT_DIR="$DATA/sandbox-grants"
+SBX_GRANT_FILE="$SBX_GRANT_DIR/$ID.json"
+SBX_LEGACY_GRANT="$STATE_REAL/$ID.sandbox-grant.json"
+# The pre-relocation record sat in state/, which the grant itself makes writable;
+# a home upgraded mid-flight must not keep one lying around.
+rm -f "$SBX_LEGACY_GRANT" 2>/dev/null || true
 
 if command -v sandbox-exec >/dev/null 2>&1 && meta_sandbox_root "$HARNESS" >/dev/null 2>&1; then
   case "$HARNESS" in
     claude)
-      # Route the grant through the worktree's .claude/settings.json rather than
-      # a --settings flag. Both reach the wrapper's ADDITIONAL_DIR_N slots, but
-      # the wrapper also FORWARDS a --settings argument to the agent CLI, where
-      # it is a single-value option: a second occurrence replaces the wrapper's
-      # own injected layer outright, silently dropping that layer's effort level,
-      # model, and model overrides. The settings-file route leaves the launched
-      # command carrying exactly one settings argument, the same one an
-      # ungranted launch carries. docs/verification/runtime-backends.md records
-      # the captured argv for both.
-      printf '{"permissions":{"additionalDirectories":["%s"]}}\n' \
-        "$(json_escape "$STATE_REAL")" > "$SBX_GRANT_FILE" || {
+      # Scoped, and restored immediately: everything this script writes after
+      # the grant - task metadata, brief copies, per-harness wiring - would
+      # otherwise inherit a private umask it was never written for.
+      sbx_old_umask=$(umask)
+      umask 077
+      mkdir -p "$SBX_GRANT_DIR" || {
+        umask "$sbx_old_umask"
+        echo "error: cannot create $SBX_GRANT_DIR for the sandbox status grant; the" \
+             "worker could not report status, so refusing to spawn $ID" >&2
+        exit 1
+      }
+      sbx_bare="{\"permissions\":{\"additionalDirectories\":[\"$(json_escape "$STATE_REAL")\"]}}"
+      sbx_merged=
+      if ! command -v jq >/dev/null 2>&1; then
+        echo "warning: jq is not installed, so the harness wrapper's own settings layer" \
+             "cannot be carried across the status grant for $ID; the worker keeps its" \
+             "default model but launches without the wrapper's effort level and model" \
+             "overrides. Install jq to remove this" >&2
+      elif ! sbx_wrapper=$(sandbox_wrapper_settings_cached "$WT" "$(meta_sandbox_root "$HARNESS")") \
+        || [ -z "$sbx_wrapper" ]; then
+        echo "warning: could not read the settings layer the harness wrapper injects for" \
+             "$ID, so the status grant cannot carry it; the worker keeps its default" \
+             "model but launches without the wrapper's effort level and model overrides" >&2
+      else
+        sbx_merged=$(printf '%s' "$sbx_wrapper" | jq -c --arg d "$STATE_REAL" \
+          '.permissions //= {} | .permissions.additionalDirectories =
+             ((.permissions.additionalDirectories // []) + [$d])' 2>/dev/null) || sbx_merged=
+        [ -n "$sbx_merged" ] ||
+          echo "warning: could not merge the status grant into the harness wrapper's" \
+               "settings layer for $ID; the worker launches without its effort level" \
+               "and model overrides" >&2
+      fi
+      printf '%s\n' "${sbx_merged:-$sbx_bare}" > "$SBX_GRANT_FILE" || {
+        umask "$sbx_old_umask"
         echo "error: cannot write the sandbox status grant at $SBX_GRANT_FILE; the" \
              "worker could not report status, so refusing to spawn $ID" >&2
         exit 1
       }
+      umask "$sbx_old_umask"
       [ -s "$SBX_GRANT_FILE" ] || {
         echo "error: the sandbox status grant at $SBX_GRANT_FILE is empty; the" \
              "worker could not report status, so refusing to spawn $ID" >&2
         exit 1
       }
-      if ! sandbox_grant_write_worktree_settings "$STATE_REAL"; then
-        # The settings file is one the project tracks and does not already carry
-        # the grant. Editing it would leave uncommitted work in the task copy, so
-        # fall back to the command-line route and name its exact cost: the agent
-        # CLI takes the last --settings and drops the wrapper's injected layer.
-        # The model default survives (the wrapper also exports it), the effort
-        # level does not.
-        SBX_SETTINGS="--settings $(shell_quote "$SBX_GRANT_FILE") "
-        echo "warning: $WT tracks .claude/settings.json, so the status grant for $ID" \
-             "rides the launch command instead. That replaces the harness wrapper's" \
-             "own settings layer for this worker: its effort level, cleanup period," \
-             "fast-mode and model-override defaults are lost (the default model is" \
-             "unaffected). Add $STATE_REAL to permissions.additionalDirectories in" \
-             "that tracked file, or stop tracking it, to avoid this" >&2
+      SBX_SETTINGS="--settings $(shell_quote "$SBX_GRANT_FILE") "
+
+      # The wrapper merges every additionalDirectories source into ten
+      # ADDITIONAL_DIR_N slots and drops the overflow silently, so a task copy
+      # carrying its own crowded settings file can push this grant out and leave
+      # a worker unable to say anything. Confirming that on every spawn would
+      # cost a full harness start each time, and measured placement puts a
+      # --settings entry early, right after the git common dir. So the cheap
+      # count decides whether the authoritative check is worth paying for, and
+      # only a genuinely crowded file pays it.
+      sbx_crowd=0
+      if [ -f "$WT/.claude/settings.json" ] && command -v jq >/dev/null 2>&1; then
+        sbx_crowd=$(jq -r '(.permissions.additionalDirectories // []) | length' \
+          "$WT/.claude/settings.json" 2>/dev/null) || sbx_crowd=0
+        case "$sbx_crowd" in ''|*[!0-9]*) sbx_crowd=0 ;; esac
+      fi
+      if [ "$sbx_crowd" -ge 8 ]; then
+        if sbx_check=$(sandbox_capture_launch_argv "$WT" --settings "$SBX_GRANT_FILE"); then
+          case " $sbx_check " in
+            *"ADDITIONAL_DIR_"*"=$STATE_REAL "*) ;;
+            *)
+              echo "error: the task copy's .claude/settings.json declares $sbx_crowd" \
+                   "additional directories and the harness wrapper had no sandbox slot" \
+                   "left for $STATE_REAL, so the worker could not report status." \
+                   "Refusing to spawn $ID" >&2
+              exit 1
+              ;;
+          esac
+        else
+          echo "warning: the task copy's .claude/settings.json declares $sbx_crowd" \
+               "additional directories, which can exhaust the wrapper's ten sandbox" \
+               "slots, and firstmate could not confirm the status grant for $ID" \
+               "reached one; if the worker never reports, this is the first thing to check" >&2
+        fi
       fi
       ;;
     *)

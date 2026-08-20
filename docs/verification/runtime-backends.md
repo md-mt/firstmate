@@ -211,38 +211,46 @@ Cursor is deliberately outside this cursor-anchored empty-composer matrix becaus
 A Meta-packaged harness runs under `sandbox-exec -f <root>/os/mac/profile.sb`, applied by the install's launcher rather than by the agent CLI.
 That profile is `(deny default)` and its writable set is the launch working directory, the temp roots, `~/Library`, `~/.<dotdir>`, the git worktree common dir the launcher adds, and up to ten `ADDITIONAL_DIR_N` subpaths the launcher fills from `permissions.additionalDirectories`.
 A firstmate home outside all of those denies every write under `state/` with `EPERM`, which refuses a crewmate's status appends, its `state/<id>.turn-ended` touch, and its `state/<id>.busy-state` record at once, while the pre-granted git common dir still lets the same worker commit and push.
-`bin/fm-spawn.sh` therefore places a grant naming this home's `state/` directory in the task worktree's own `.claude/settings.json`.
+`bin/fm-spawn.sh` therefore launches `claude` with `--settings` pointing at a per-task grant under `data/sandbox-grants/`.
 The grant is a directory rather than one file because the profile can only express `(subpath ...)`, and because firstmate's own hook contract needs directory-level writes there - an atomic `mv` onto `state/<id>.busy-state` and a `mkdir` lock.
 
-### Why the grant does not ride the launch command
+### Where the grant file may live
+
+Every channel the launcher reads is a file, so the file's own location decides whether a worker can rewrite the grant it will be launched under.
+Measured from inside a real sandboxed worker: the worktree and `state/` are writable to it, `data/` is not.
+A grant file inside either writable location is a grant channel rather than a setting - the worker adds a directory, the file outlives the task, and the next launch into that worktree runs wider - so the grant lives under `data/` and is rewritten from scratch on every spawn.
+
+### What the launch command costs
 
 The launcher injects its own `--settings <inline JSON>` for the agent CLI and forwards the caller's arguments after it.
-`--settings` is single-valued, so a grant passed that way arrives second and replaces the launcher's layer outright.
-Captured on 2026-08-20 by shimming `sandbox-exec` onto `PATH` and reading the composed command, with `claude --version` as the inner command:
+`--settings` is single-valued and the CLI takes the last occurrence, replacing rather than merging, so a grant handed over as a bare file drops the launcher's layer along with its effort level and model overrides.
+`bin/fm-spawn.sh` therefore captures that layer and merges the grant into a copy of it, by running the harness with `sandbox-exec` shimmed onto `PATH` so the composed command is recorded instead of executed.
+Captured on 2026-08-20 with `claude --version` as the inner command:
 
 ```text
-A: no grant                       1 settings argument
-   --settings {"cleanupPeriodDays":15,"effortLevel":"high","fastMode":false,"model":"claude-opus-5[1m]",...}
-B: grant via --settings <file>    2 settings arguments   <- displaces the layer above
-C: grant via worktree settings    1 settings argument    <- identical to A
+wrapper layer, verbatim:
+  {"cleanupPeriodDays":15,"effortLevel":"high","fastMode":false,
+   "model":"claude-opus-5[1m]","modelOverrides":{"claude-fable-5":"claude-fable-5[1m]"}}
+
+slots, in a git worktree (the production shape):
+  ADDITIONAL_DIR_0=<repo>/.git        <- the launcher's own git common dir
+  ADDITIONAL_DIR_1=<home>/state       <- the grant
+  ADDITIONAL_DIR_2..9=<worktree>      <- unused slots default to the working directory
 ```
 
-All three place the grant in a real seatbelt slot, so only the settings layer distinguishes them:
-
-```text
-A: ADDITIONAL_DIR_0=<worktree>          (unused slots default to the working directory)
-B: ADDITIONAL_DIR_0=<home>/state
-C: ADDITIONAL_DIR_0=<home>/state
-```
-
-The default model survives route B because the launcher also exports it (`ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5[1m]`, present and identical in both A and B), but `effortLevel` rides only the settings JSON and is lost.
-Route C is therefore the shipped path; route B remains as a warned fallback for a project that tracks `.claude/settings.json`, since editing a tracked file would leave uncommitted work in the task copy.
+Outside a git worktree the grant lands in slot 0 instead, because the launcher has no git common dir to spend it on; the worktree layout above is the one production uses.
+The default model survives even an unmerged grant, because the launcher also exports it (`ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5[1m]`, present and identical with and without a grant), but `effortLevel` rides only the settings JSON.
 `.claude/settings.local.json` is not a usable channel: the launcher does not read it for `additionalDirectories`, with or without a `settings.json` beside it.
+
+Because the launcher merges every `additionalDirectories` source into ten slots and drops the overflow silently, `bin/fm-spawn.sh` re-reads the composed command after building the grant and refuses the spawn if the state directory did not reach a slot.
 
 ### Live guard
 
-Verified on 2026-08-20 on macOS 25.6.0 arm64 against Claude Code at Meta 2.1.236, with the scratch home placed in `$HOME` so it sits outside every default writable root, and the workspace a real git worktree so the wrapper spends `ADDITIONAL_DIR_0` on the git common dir exactly as it does in production.
+Verified on 2026-08-20 on macOS 25.6.0 arm64 against Claude Code at Meta 2.1.236, with the scratch home placed in `$HOME` so it sits outside every default writable root, and the workspace a real git worktree so the launcher spends `ADDITIONAL_DIR_0` on the git common dir exactly as it does in production.
 The writes ride a Stop hook, so the verdict is the sandbox's rather than the model's, and a marker written to an always-writable path separates "the sandbox refused" from "the turn never ran".
+
+This guard cannot be run from inside a sandbox-wrapped worker: applying a seatbelt inside one is refused (`sandbox-exec: sandbox_apply: Operation not permitted`), so the harness never starts.
+Run it directly from an unwrapped shell.
 
 ```sh
 FM_SANDBOX_GRANT_LIVE=1 tests/fm-spawn-sandbox-grant-live-e2e.test.sh
@@ -252,10 +260,10 @@ Observed output:
 
 ```text
 ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.236 (Claude Code) ): an ungranted state write is refused (the hazard is real)
-ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.236 (Claude Code) ): the worktree settings grant makes the task's status file writable
+ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.236 (Claude Code) ): the grant makes the task's status file writable
 ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.236 (Claude Code) ): the grant stays scoped to state/ and leaves data/ refused
-ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.236 (Claude Code) ): the production grant leaves the wrapper's settings layer intact (one settings argument)
-ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.236 (Claude Code) ): the --settings fallback still costs the wrapper's layer, as documented and warned about
+ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.236 (Claude Code) ): the grant reaches a real seatbelt slot in the worktree shape
+ok - claude (Claude Code at Meta (https://fburl.com/claude.code.users) Using AI Gateway (Vertex upstream) 2.1.236 (Claude Code) ): the settings the CLI ends up with carry both the wrapper's layer and the grant
 # codex: sandbox-wrapped, but firstmate has no verified grant route for it; fm-spawn warns at spawn time instead of launching a silent worker
 # opencode: sandbox-wrapped, but firstmate has no verified grant route for it; fm-spawn warns at spawn time instead of launching a silent worker
 # pi: sandbox-wrapped, but firstmate has no verified grant route for it; fm-spawn warns at spawn time instead of launching a silent worker
